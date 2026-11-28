@@ -1,0 +1,217 @@
+# Keeps `vendor` (this fork's default branch) on the newest upstream DuoWave release with our patches on top, tests
+# them, and publishes the gateway as ghcr.io/salekseev/duowave-gateway:<version>-vendor for salekseev/stacks.
+#
+# vendor = the newest upstream release + the commits that add this pipeline + our fixes. A scheduled run builds only
+# when upstream released, when nothing is published for the current version yet, or when `vendor` moved past the
+# published image (a patch was added); a run started by hand always builds. There is no push trigger: this workflow's
+# own force-push would start it again and publish a new digest each time.
+#
+# The image is pushed only after it passed its checks and the branch token was granted, so a run that fails before
+# the push publishes nothing. A patch that no longer applies opens an issue here; stacks keeps running the current
+# image. Upstream's own workflows stay disabled in this fork: every publishing run disables any new one a rebase brings.
+#
+# Design: salekseev/stacks, docs/superpowers/specs/2026-11-28-duowave-vendor-images-design.md
+name: vendor
+
+on:
+  schedule:
+    - cron: '41 5 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The branch to refresh (only `vendor` publishes)
+        default: vendor
+      publish:
+        description: Push the image and the branch
+        type: boolean
+        default: true
+
+concurrency:
+  group: vendor
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+  issues: write
+  actions: write
+  id-token: write
+
+# bash -eo pipefail: a failing command piped into tee fails its step.
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE: ghcr.io/salekseev/duowave-gateway
+  UPSTREAM: https://github.com/duowaveai/duowave.git
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      REF: ${{ inputs.ref || 'vendor' }}
+      PUBLISH: ${{ github.event_name == 'schedule' || (inputs.publish && (inputs.ref || 'vendor') == 'vendor') }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.REF }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Test the planner
+        run: bash .github/vendor/plan_test.sh
+
+      - name: Fetch upstream's releases
+        run: git fetch --quiet --force --tags "$UPSTREAM"
+
+      - name: Upstream releases
+        id: tags
+        run: .github/vendor/plan.sh tags "$REF" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Anything to do?
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          LATEST: ${{ steps.tags.outputs.latest }}
+          BASE: ${{ steps.tags.outputs.base }}
+          HEAD: ${{ steps.tags.outputs.head }}
+        run: |
+          published=$(docker buildx imagetools inspect "$IMAGE:${BASE#v}-vendor" --format '{{json .Image}}' 2>/dev/null \
+            | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty' || true)
+          PUBLISHED=$published .github/vendor/plan.sh decide | tee -a "$GITHUB_OUTPUT"
+
+      - name: Rebase onto the newest release
+        id: rebase
+        if: steps.plan.outputs.build == 'true' && steps.tags.outputs.latest != steps.tags.outputs.base
+        env:
+          LATEST: ${{ steps.tags.outputs.latest }}
+          BASE: ${{ steps.tags.outputs.base }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git rebase --onto "$LATEST" "$BASE" "$REF"; then
+            echo "commit=$(git log -1 --format='%h %s' REBASE_HEAD 2>/dev/null || echo unknown)" >> "$GITHUB_OUTPUT"
+            git rebase --abort
+            exit 1
+          fi
+          git log --oneline "$LATEST..$REF"
+
+      - name: The rebased head
+        id: head
+        if: steps.plan.outputs.build == 'true'
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 10.11.2026
+        if: steps.plan.outputs.build == 'true'
+
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.plan.outputs.build == 'true'
+
+      - name: Test our patches
+        if: steps.plan.outputs.build == 'true'
+        run: cargo test -p duowave-ears --features yandex-station
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.plan.outputs.build == 'true'
+
+      # Built into the local daemon only; it is pushed further down, once the checks and the branch token are through.
+      # DUOWAVE_PACKAGES_FEED is the catalog upstream's release builds in. The update feed stays empty: Renovate brings
+      # new versions to stacks.
+      - name: Build the gateway
+        if: steps.plan.outputs.build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.prod
+          target: production
+          platforms: linux/amd64
+          provenance: false
+          load: true
+          push: false
+          build-args: |
+            DUOWAVE_PACKAGES_FEED=https://packages.duowave.app/catalog.json
+          tags: ${{ env.IMAGE }}:${{ steps.tags.outputs.version }}-vendor
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.head.outputs.sha }}
+            org.opencontainers.image.version=${{ steps.tags.outputs.version }}-vendor
+          cache-from: type=gha,scope=gateway
+          cache-to: type=gha,scope=gateway,mode=max,ignore-error=true
+
+      - name: The image is the version it says
+        if: steps.plan.outputs.build == 'true'
+        env:
+          VERSION: ${{ steps.tags.outputs.version }}
+        run: docker run --rm --entrypoint duowave "$IMAGE:$VERSION-vendor" --version | grep -Fx "duowave $VERSION"
+
+      - name: Token to push the branch
+        id: sts
+        if: steps.plan.outputs.build == 'true' && env.PUBLISH == 'true'
+        uses: octo-sts/action@f603d3be9d8dd9871a265776e625a27b00effe05 # v1.1.1
+        with:
+          scope: ${{ github.repository }}
+          identity: vendor
+
+      - name: Publish the image
+        if: steps.plan.outputs.build == 'true' && env.PUBLISH == 'true'
+        env:
+          VERSION: ${{ steps.tags.outputs.version }}
+        run: docker push "$IMAGE:$VERSION-vendor"
+
+      - name: Push the branch
+        if: steps.plan.outputs.build == 'true' && env.PUBLISH == 'true'
+        env:
+          TOKEN: ${{ steps.sts.outputs.token }}
+          OLD: ${{ steps.tags.outputs.head }}
+        run: git push --force-with-lease="refs/heads/$REF:$OLD" "https://x-access-token:${TOKEN}@github.com/${GH_REPO}.git" "$REF:refs/heads/$REF"
+
+      - name: Keep upstream's workflows off
+        if: env.PUBLISH == 'true'
+        run: |
+          gh workflow list --all --json path,state \
+            --jq '.[] | select(.state == "active" and .path != ".github/workflows/vendor.yml") | .path' \
+            | while read -r path; do gh workflow disable "$(basename "$path")"; done
+
+      - name: Close the issue
+        if: steps.plan.outputs.build == 'true' && env.PUBLISH == 'true'
+        env:
+          VERSION: ${{ steps.tags.outputs.version }}
+          SHA: ${{ steps.head.outputs.sha }}
+        run: |
+          gh issue list --state open --search 'in:title "vendor:"' --json number --jq '.[].number' \
+            | while read -r number; do
+                gh issue close "$number" --comment "Refreshed: published $IMAGE:$VERSION-vendor from $SHA."
+              done
+
+      - name: Open the issue
+        if: failure() && (steps.tags.outcome == 'failure' || steps.rebase.outcome == 'failure')
+        env:
+          LATEST: ${{ steps.tags.outputs.latest }}
+          COMMIT: ${{ steps.rebase.outputs.commit }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -n "$COMMIT" ]; then
+            title="vendor: patches do not apply to $LATEST"
+            body="Rebasing \`$REF\` onto $LATEST stopped at $COMMIT. Nothing was published. Run: $RUN"
+          else
+            title="vendor: no upstream release found under $REF"
+            body="No upstream release tag is an ancestor of \`$REF\`. Nothing was published. Run: $RUN"
+          fi
+          number=$(gh issue list --state open --search "in:title \"$title\"" --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

@@ -1,0 +1,11 @@
+# octo-sts: a short-lived token for .github/workflows/vendor.yml to force-push the rebased `vendor`. The built-in
+# GITHUB_TOKEN cannot push changes to workflow files. Only runs on `vendor` (the default branch) qualify.
+# This repository was created after GitHub's July 2026 change, so its OIDC subject is the immutable form
+# repo:OWNER@OWNER_ID/REPO@REPO_ID (GET /repos/salekseev/duowave/actions/oidc/customization/sub).
+issuer: https://token.actions.githubusercontent.com
+subject: repo:salekseev@100800/duowave@1473396004:ref:refs/heads/vendor
+
+permissions:
+  contents: write
+  workflows: write
+  metadata: read
